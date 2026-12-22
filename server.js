@@ -13,6 +13,15 @@ import { Admin, Skill, Stats, Project } from './models.js';
 
 dotenv.config();
 
+// Secrets come from the host's environment variables (Render → Environment);
+// .env is only for local development and is not in git. Without a database URL
+// the API cannot work, so stop here: the host then marks the deploy as failed
+// and keeps the previous version running instead of serving a broken API.
+if (!process.env.MONGO_URI) {
+    console.error('❌ MONGO_URI is not set. Add it under Render → Environment (or in .env locally).');
+    process.exit(1);
+}
+
 const app = express();
 const PORT = process.env.PORT || 5000;
 
