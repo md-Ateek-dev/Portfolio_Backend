@@ -7,7 +7,6 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { rateLimit } from 'express-rate-limit';
 import { v2 as cloudinary } from 'cloudinary';
-import { CloudinaryStorage } from 'multer-storage-cloudinary';
 import multer from 'multer';
 import { Admin, Skill, Stats, Project } from './models.js';
 
@@ -86,7 +85,7 @@ async function setupOnConnect() {
     const { ADMIN_USER, ADMIN_PASSWORD } = process.env;
     if (ADMIN_USER && ADMIN_PASSWORD) {
         const password = await bcrypt.hash(ADMIN_PASSWORD, 12);
-        await Admin.findOneAndUpdate({}, { username: ADMIN_USER, password }, { upsert: true, new: true });
+        await Admin.findOneAndUpdate({}, { username: ADMIN_USER, password }, { upsert: true, returnDocument: 'after' });
         await Admin.deleteMany({ username: { $ne: ADMIN_USER } });
         console.log('✅ Admin credentials synced from environment');
     } else {
@@ -220,7 +219,7 @@ app.post('/api/skills', requireAuth, async (req, res) => {
 
 app.put('/api/skills/:id', requireAuth, async (req, res) => {
     try {
-        const skill = await Skill.findByIdAndUpdate(req.params.id, pick(req.body, SKILL_FIELDS), { new: true, runValidators: true });
+        const skill = await Skill.findByIdAndUpdate(req.params.id, pick(req.body, SKILL_FIELDS), { returnDocument: 'after', runValidators: true });
         if (!skill) return res.status(404).json({ error: 'Skill not found' });
         scheduleSiteRebuild();
         res.json(skill);
@@ -252,7 +251,7 @@ app.get('/api/stats', async (req, res) => {
 
 app.put('/api/stats', requireAuth, async (req, res) => {
     try {
-        const stats = await Stats.findOneAndUpdate({}, pick(req.body, STATS_FIELDS), { new: true, upsert: true, runValidators: true });
+        const stats = await Stats.findOneAndUpdate({}, pick(req.body, STATS_FIELDS), { returnDocument: 'after', upsert: true, runValidators: true });
         scheduleSiteRebuild();
         res.json(stats);
     } catch (err) {
@@ -283,7 +282,7 @@ app.post('/api/projects', requireAuth, async (req, res) => {
 
 app.put('/api/projects/:id', requireAuth, async (req, res) => {
     try {
-        const project = await Project.findByIdAndUpdate(req.params.id, pick(req.body, PROJECT_FIELDS), { new: true, runValidators: true });
+        const project = await Project.findByIdAndUpdate(req.params.id, pick(req.body, PROJECT_FIELDS), { returnDocument: 'after', runValidators: true });
         if (!project) return res.status(404).json({ error: 'Project not found' });
         scheduleSiteRebuild();
         res.json(project);
@@ -315,27 +314,45 @@ if (missingCloudinaryKeys.length) {
     console.warn(`⚠️  ${missingCloudinaryKeys.join(', ')} not set – image uploads will fail. Add them under Render → Environment.`);
 }
 
+// The file is held in memory (max 5 MB) and streamed straight to Cloudinary.
 const upload = multer({
-    storage: new CloudinaryStorage({
-        cloudinary,
-        params: { folder: 'portfolio_projects', allowed_formats: ['jpg', 'jpeg', 'png', 'webp'] },
-    }),
-    limits: { fileSize: 5 * 1024 * 1024 },
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024, files: 1 },
     fileFilter: (req, file, cb) => cb(null, /^image\/(jpeg|png|webp)$/.test(file.mimetype)),
 });
+
+function uploadToCloudinary(buffer) {
+    return new Promise((resolve, reject) => {
+        cloudinary.uploader
+            .upload_stream(
+                {
+                    folder: 'portfolio_projects',
+                    resource_type: 'image',
+                    allowed_formats: ['jpg', 'jpeg', 'png', 'webp'],
+                },
+                (err, result) => (err ? reject(err) : resolve(result)),
+            )
+            .end(buffer);
+    });
+}
 
 app.post('/api/upload', requireAuth, (req, res) => {
     if (missingCloudinaryKeys.length) {
         return fail(res, 503, 'Image uploads are not set up on the server: Cloudinary keys are missing in its environment variables');
     }
-    upload.single('image')(req, res, (err) => {
+    upload.single('image')(req, res, async (err) => {
         if (err?.code === 'LIMIT_FILE_SIZE') return fail(res, 400, 'Image must be 5 MB or smaller', err);
-        if (err?.http_code === 401) {
-            return fail(res, 502, "Image upload failed: Cloudinary rejected the server's API key/secret – check them in the server's environment variables", err);
-        }
         if (err) return fail(res, 400, 'Image upload failed', err);
         if (!req.file) return fail(res, 400, 'Please choose a JPG, PNG or WebP image');
-        return res.status(201).json({ w_imag: req.file.path });
+        try {
+            const result = await uploadToCloudinary(req.file.buffer);
+            return res.status(201).json({ w_imag: result.secure_url });
+        } catch (uploadErr) {
+            if (uploadErr?.http_code === 401) {
+                return fail(res, 502, "Image upload failed: Cloudinary rejected the server's API key/secret – check them in the server's environment variables", uploadErr);
+            }
+            return fail(res, 400, 'Image upload failed', uploadErr);
+        }
     });
 });
 
