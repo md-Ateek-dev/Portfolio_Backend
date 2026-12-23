@@ -309,6 +309,12 @@ cloudinary.config({
     api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
+const CLOUDINARY_KEYS = ['CLOUDINARY_CLOUD_NAME', 'CLOUDINARY_API_KEY', 'CLOUDINARY_API_SECRET'];
+const missingCloudinaryKeys = CLOUDINARY_KEYS.filter((key) => !process.env[key]);
+if (missingCloudinaryKeys.length) {
+    console.warn(`⚠️  ${missingCloudinaryKeys.join(', ')} not set – image uploads will fail. Add them under Render → Environment.`);
+}
+
 const upload = multer({
     storage: new CloudinaryStorage({
         cloudinary,
@@ -319,8 +325,15 @@ const upload = multer({
 });
 
 app.post('/api/upload', requireAuth, (req, res) => {
+    if (missingCloudinaryKeys.length) {
+        return fail(res, 503, 'Image uploads are not set up on the server: Cloudinary keys are missing in its environment variables');
+    }
     upload.single('image')(req, res, (err) => {
-        if (err) return fail(res, 400, err.code === 'LIMIT_FILE_SIZE' ? 'Image must be 5 MB or smaller' : 'Image upload failed', err);
+        if (err?.code === 'LIMIT_FILE_SIZE') return fail(res, 400, 'Image must be 5 MB or smaller', err);
+        if (err?.http_code === 401) {
+            return fail(res, 502, "Image upload failed: Cloudinary rejected the server's API key/secret – check them in the server's environment variables", err);
+        }
+        if (err) return fail(res, 400, 'Image upload failed', err);
         if (!req.file) return fail(res, 400, 'Please choose a JPG, PNG or WebP image');
         return res.status(201).json({ w_imag: req.file.path });
     });
